@@ -12,12 +12,13 @@
 #>
 param(
     [switch]$Cli,
+    [switch]$Quick,
     [switch]$SaveHtml,
     [switch]$SelfTestXaml
 )
 
 $ErrorActionPreference = 'Continue'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # ============================================================================
@@ -319,10 +320,18 @@ function Test-TcpTlsEndpoint {
             $ssl.Dispose()
         }
     } catch {
-        $result.ErrorStage = 'TCP'
-        $msg = $_.Exception.Message
-        if ($_.Exception.InnerException) { $msg = "$msg ($($_.Exception.InnerException.Message))" }
-        $result.ErrorText = $msg
+        $sockEx = $_.Exception.InnerException
+        if (-not $sockEx -and ($_.Exception -is [System.Net.Sockets.SocketException])) { $sockEx = $_.Exception }
+        if ($sockEx -is [System.Net.Sockets.SocketException] -and $sockEx.ErrorCode -eq 10061) {
+            $result.ErrorStage = 'PORT_CLOSED'
+            $result.TcpMs = [int]$sw.ElapsedMilliseconds
+            $result.ErrorText = "Сервер OVH ответил (TCP RST за $($result.TcpMs) мс), порт $Port уже закрыт — старый инстанс/данж выключен, сам маршрут до OVH работает"
+        } else {
+            $result.ErrorStage = 'TCP'
+            $msg = $_.Exception.Message
+            if ($_.Exception.InnerException) { $msg = "$msg ($($_.Exception.InnerException.Message))" }
+            $result.ErrorText = $msg
+        }
     } finally {
         $tcp.Dispose()
     }
@@ -505,27 +514,216 @@ function Get-LocalEnvironment {
     }
 }
 
+function Read-ZapretState {
+    param([string]$ZapretDir)
+    $running = $null -ne (Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
+    $res = [PSCustomObject]@{
+        Found          = $false
+        ZapretDir      = $null
+        Running        = $running
+        HasServiceBat  = $false
+        HasFarever     = $false
+        GameFilterMode = 'unknown'
+        IpsetMode      = 'unknown'
+    }
+    if (-not $ZapretDir -or -not (Test-Path -LiteralPath $ZapretDir -ErrorAction SilentlyContinue)) {
+        return $res
+    }
+
+    $res.Found = $true
+    $res.ZapretDir = $ZapretDir
+    $res.HasServiceBat = Test-Path -LiteralPath ([System.IO.Path]::Combine($ZapretDir, 'service.bat')) -ErrorAction SilentlyContinue
+
+    # Check farever.net in lists\list-general-user.txt or list-general.txt
+    foreach ($lf in @('lists\list-general-user.txt', 'lists\list-general.txt')) {
+        $fp = [System.IO.Path]::Combine($ZapretDir, $lf)
+        if (Test-Path -LiteralPath $fp -ErrorAction SilentlyContinue) {
+            try {
+                $lines = Get-Content -LiteralPath $fp -ErrorAction SilentlyContinue
+                foreach ($l in $lines) {
+                    if ($l.Trim().ToLower() -eq 'farever.net') { $res.HasFarever = $true; break }
+                }
+            } catch {}
+        }
+        if ($res.HasFarever) { break }
+    }
+
+    # Check Flowseal utils\game_filter.enabled
+    $gfPath = [System.IO.Path]::Combine($ZapretDir, 'utils\game_filter.enabled')
+    if (Test-Path -LiteralPath $gfPath -ErrorAction SilentlyContinue) {
+        try {
+            $gfVal = ([System.IO.File]::ReadAllText($gfPath)).Trim().ToLower()
+            if ($gfVal -eq 'udp') { $res.GameFilterMode = 'udp' }
+            elseif ($gfVal -eq 'tcp') { $res.GameFilterMode = 'tcp' }
+            elseif ($gfVal -eq 'all') { $res.GameFilterMode = 'all' }
+            elseif ($gfVal -eq 'disabled' -or $gfVal -eq 'none') { $res.GameFilterMode = 'disabled' }
+            else { $res.GameFilterMode = 'enabled' }
+        } catch {
+            $res.GameFilterMode = 'enabled'
+        }
+    } else {
+        $res.GameFilterMode = 'disabled'
+    }
+
+    # Check lists\ipset-all.txt
+    $ipPath = [System.IO.Path]::Combine($ZapretDir, 'lists\ipset-all.txt')
+    if (Test-Path -LiteralPath $ipPath -ErrorAction SilentlyContinue) {
+        try {
+            $nonEmpty = @(Get-Content -LiteralPath $ipPath -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+            if ($nonEmpty.Count -eq 0) {
+                $res.IpsetMode = 'any'
+            } elseif ($nonEmpty.Count -eq 1 -and $nonEmpty[0] -match '^203\.0\.113\.113') {
+                $res.IpsetMode = 'none'
+            } else {
+                $res.IpsetMode = "loaded ($($nonEmpty.Count))"
+            }
+        } catch {
+            $res.IpsetMode = 'unknown'
+        }
+    } else {
+        $res.IpsetMode = 'missing'
+    }
+
+    return $res
+}
+
+function Find-ZapretInstall {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    # 1. Running winws.exe process
+    try {
+        $proc = Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($proc -and $proc.Path) {
+            $binDir = Split-Path -Parent $proc.Path
+            $rootDir = Split-Path -Parent $binDir
+            if ($rootDir -and -not $candidates.Contains($rootDir)) { $candidates.Add($rootDir) }
+        }
+    } catch {}
+
+    # 2. Installed Windows service 'zapret'
+    try {
+        $svc = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -ErrorAction SilentlyContinue
+        if ($svc -and $svc.ImagePath) {
+            if ($svc.ImagePath -match '"([^"]+winws\.exe)"' -or $svc.ImagePath -match '([^\s]+winws\.exe)') {
+                $exeP = $Matches[1]
+                $rootDir = Split-Path -Parent (Split-Path -Parent $exeP)
+                if ($rootDir -and -not $candidates.Contains($rootDir)) { $candidates.Add($rootDir) }
+            }
+        }
+    } catch {}
+
+    # 3. Common user folders (shallow scan, fast)
+    $roots = @(
+        [Environment]::GetFolderPath('Desktop'),
+        [System.IO.Path]::Combine($env:USERPROFILE, 'Downloads'),
+        [Environment]::GetFolderPath('MyDocuments'),
+        'C:\', 'D:\', 'E:\'
+    )
+    foreach ($r in $roots) {
+        if (-not $r) { continue }
+        try {
+            if (Test-Path -LiteralPath $r -ErrorAction SilentlyContinue) {
+                $dirs = Get-ChildItem -LiteralPath $r -Directory -Filter '*zapret*' -ErrorAction SilentlyContinue
+                foreach ($d in $dirs) {
+                    if (-not $candidates.Contains($d.FullName)) { $candidates.Add($d.FullName) }
+                }
+            }
+        } catch {}
+    }
+
+    $foundDir = $null
+    foreach ($c in $candidates) {
+        if (-not $c) { continue }
+        try {
+            $hasSvc = Test-Path -LiteralPath ([System.IO.Path]::Combine($c, 'service.bat')) -ErrorAction SilentlyContinue
+            $hasLists = Test-Path -LiteralPath ([System.IO.Path]::Combine($c, 'lists')) -ErrorAction SilentlyContinue
+            if ($hasSvc -or $hasLists) {
+                $foundDir = $c
+                break
+            }
+        } catch {}
+    }
+
+    return (Read-ZapretState -ZapretDir $foundDir)
+}
+
+function Invoke-QuickFareverTest {
+    param([scriptblock]$OnProgress)
+    if ($OnProgress) { & $OnProgress 20 'Быстрый тест: чтение game.log и DNS (IPv4)...' }
+    $inst = Find-FareverInstall
+    $log  = Parse-FareverLog -LogPath $inst.LogPath
+    $zap  = Find-ZapretInstall
+
+    $masterHost = if ($log.MasterHost) { $log.MasterHost } else { 'master.farever.net' }
+    $masterIp = $null
+    try {
+        $r = Resolve-DnsName -Name $masterHost -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1
+        if ($r) { $masterIp = $r.IPAddress }
+    } catch {
+        try {
+            $r2 = Resolve-DnsName -Name $masterHost -Type A -Server '1.1.1.1' -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1
+            if ($r2) { $masterIp = $r2.IPAddress }
+        } catch {}
+    }
+
+    $eps = New-Object System.Collections.Generic.List[object]
+    if ($OnProgress) { & $OnProgress 55 "Быстрый тест TCP + TLS 1.3 (${masterHost}:60442)..." }
+    $epMaster = Test-TcpTlsEndpoint -Label 'Мастер-сервер (авторизация)' -HostName $masterHost -IpAddress $masterIp -Port 60442 -TimeoutMs 3500
+    $eps.Add($epMaster)
+
+    $shardHost = $log.WorldServerHost
+    $shardPort = $log.WorldServerPort
+    if (-not $shardHost -and $log.MenuServerHost) {
+        $shardHost = $log.MenuServerHost
+        $shardPort = $log.MenuServerPort
+    }
+    $epShard = $null
+    if ($shardHost -and $shardPort) {
+        $shardIp = $null
+        try {
+            $rs = Resolve-DnsName -Name $shardHost -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1
+            if ($rs) { $shardIp = $rs.IPAddress }
+        } catch {}
+        if ($OnProgress) { & $OnProgress 82 "Быстрый тест шарда (${shardHost}:${shardPort})..." }
+        $epShard = Test-TcpTlsEndpoint -Label 'Последний шард из game.log' -HostName $shardHost -IpAddress $shardIp -Port $shardPort -TimeoutMs 3500
+        $eps.Add($epShard)
+    }
+
+    $shardOkOrClosed = (-not $epShard) -or ($epShard.TcpOk -and $epShard.TlsOk) -or ($epShard.ErrorStage -eq 'PORT_CLOSED')
+    $okAll = $epMaster.TcpOk -and $epMaster.TlsOk -and $shardOkOrClosed
+    if ($OnProgress) { & $OnProgress 100 'Быстрый тест завершён' }
+
+    return [PSCustomObject]@{
+        Timestamp = (Get-Date).ToString('HH:mm:ss')
+        OkAll     = $okAll
+        Endpoints = $eps
+        Zapret    = $zap
+    }
+}
+
 function Invoke-FareverDiagnostics {
     param([scriptblock]$OnProgress)
 
     $report = [ordered]@{
-        Timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-        Install   = $null
-        Config    = $null
-        Log       = $null
-        DnsMaster = $null
-        DnsShard  = $null
-        Endpoints = New-Object System.Collections.Generic.List[object]
+        Timestamp  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Install    = $null
+        Config     = $null
+        Log        = $null
+        Zapret     = $null
+        DnsMaster  = $null
+        DnsShard   = $null
+        Endpoints  = New-Object System.Collections.Generic.List[object]
         PingMaster = $null
         PingShard  = $null
-        Env       = $null
-        Verdict   = $null
+        Env        = $null
+        Verdict    = $null
     }
 
-    if ($OnProgress) { & $OnProgress 10 'Поиск установки Farever и чтение game.log...' }
+    if ($OnProgress) { & $OnProgress 10 'Поиск установки Farever, Zapret и чтение game.log...' }
     $report.Install = Find-FareverInstall
     $report.Config  = Read-FareverConfig -ConfigPath $report.Install.ConfigPath
     $report.Log     = Parse-FareverLog -LogPath $report.Install.LogPath
+    $report.Zapret  = Find-ZapretInstall
 
     if ($OnProgress) { & $OnProgress 25 'Проверка локальной среды (Steam, Firewall, адаптеры)...' }
     $report.Env = Get-LocalEnvironment -ExePath $report.Install.ExePath
@@ -596,23 +794,34 @@ function Invoke-FareverDiagnostics {
         $level = 'ERROR'
         $title = 'TCP-соединение до master.farever.net:60442 (OVH) не проходит'
         $details.Add("DNS определил IP $($report.DnsMaster.BestIp), но порт 60442 не ответил ($($epMaster.ErrorText)).")
-        $details.Add('Серверы Farever хостятся на OVH и работают по чистому TCP+TLS на портах 60442 и 6000-6xxx — многие провайдеры режут прямые соединения к этим подсетям OVH.')
-        $actions.Add('Используйте альтернативный маршрут (игровой ускоритель или свой VPN/роутер) с маршрутизацией по процессу Farever.exe или по доменам *.farever.net.')
-        $actions.Add('Не полагайтесь на списки из 5-10 ручных IP — каждый игровой шард/данж открывается на новом IP из пулов OVH.')
+        $details.Add('Серверы Farever хостятся на OVH и работают по чистому TCP+TLS на портах 60442 и 6000-6xxx (UDP не используется).')
+        if ($report.Zapret -and $report.Zapret.Found) {
+            $zHints = New-Object System.Collections.Generic.List[string]
+            if (-not $report.Zapret.HasFarever) { $zHints.Add('нет farever.net в list-general-user.txt') }
+            if ($report.Zapret.GameFilterMode -eq 'disabled' -or $report.Zapret.GameFilterMode -eq 'udp') { $zHints.Add("Game Filter = $($report.Zapret.GameFilterMode) (нужен TCP/all)") }
+            if ($report.Zapret.IpsetMode -eq 'none') { $zHints.Add('IPSet = none (нужен any или loaded)') }
+            if ($zHints.Count -gt 0) {
+                $details.Add("В найденном Zapret замечены недонастройки: $($zHints -join '; ').")
+            }
+            $actions.Add('Нажмите «Настроить для Zapret» ниже (добавит farever.net и откроет service.bat для включения Game Filter TCP / смены стратегии), затем нажмите «Быстрый тест (2 сек)».')
+        } else {
+            $actions.Add('Если пользуетесь Zapret (Flowseal) — нажмите «Настроить для Zapret» ниже, включите Game Filter (TCP/all), IPSet = any и проверьте стратегии через «Быстрый тест (2 сек)».')
+        }
+        $actions.Add('Если провайдер режет OVH жёстко по IP — используйте альтернативный маршрут (ускоритель или прокси/туннель по процессу Farever.exe / *.farever.net).')
     }
     elseif (-not $epMaster.TlsOk) {
         $level = 'ERROR'
         $title = 'TCP до мастера проходит, но рвётся TLS-рукопожатие'
         $details.Add("Порт 60442 открылся за $($epMaster.TcpMs) мс, но TLS 1.3 завершился ошибкой: $($epMaster.ErrorText).")
-        $actions.Add('Проверьте антивирус (отключите HTTPS/SSL-сканирование трафика для Farever.exe) и точность системного времени Windows.')
-        $actions.Add('Если антивирус ни при чём — вероятна фильтрация TLS на нестандартных портах со стороны провайдера; поможет туннель/ускоритель для Farever.exe.')
+        $actions.Add('Проверьте антивирус (отключите HTTPS/SSL-сканирование для Farever.exe) и точность системного времени Windows.')
+        $actions.Add('Если пользуетесь Zapret — нажмите «Настроить для Zapret», включите Game Filter (TCP/all) и подберите стратегию кнопкой «Быстрый тест (2 сек)».')
     }
-    elseif ($epShardObj -and (-not $epShardObj.TcpOk -or -not $epShardObj.TlsOk)) {
+    elseif ($epShardObj -and (-not $epShardObj.TcpOk -or -not $epShardObj.TlsOk) -and ($epShardObj.ErrorStage -ne 'PORT_CLOSED')) {
         $level = 'ERROR'
         $title = 'Мастер-сервер доступен, но последний игровой шард не отвечает'
         $details.Add("master.farever.net:60442 прошёл (TLS $($epMaster.TlsProtocol)), а $($epShardObj.HostName):$($epShardObj.Port) ($($epShardObj.IpAddress)) упал на этапе $($epShardObj.ErrorStage): $($epShardObj.ErrorText).")
-        $details.Add('Частая причина: в маршрутизации прописан только один IP мастера, а шард мира сидит на другой подсети OVH (либо этот конкретный шард уже выключен/перегружен).')
-        $actions.Add('Настройте маршрутизацию строго по процессу Farever.exe или по маске *.farever.net, а не по одному IP.')
+        $details.Add('Частая причина: прописаны единичные IP вместо домена/IPSet, а шард мира сидит на другой подсети OVH (либо конкретный шард сейчас выключен/перегружен).')
+        $actions.Add('В Zapret нажмите «Настроить для Zapret» и проверьте, что включён Game Filter (TCP) и IPSet = any; для прокси/туннелей используйте *.farever.net или процесс Farever.exe.')
     }
     else {
         # Both Master and Shard (if known) passed TCP+TLS! Check warnings.
@@ -714,6 +923,9 @@ function Format-TextReport {
     [void]$sb.AppendLine("  Proxy Enabled : $($Report.Env.ProxyEnabled)")
     [void]$sb.AppendLine("  FW Blocks     : $(if ($Report.Env.FirewallBlocks.Count -gt 0) { $Report.Env.FirewallBlocks -join ', ' } else { 'none' })")
     [void]$sb.AppendLine("  VPN Adapters  : $(if ($Report.Env.VpnAdapters.Count -gt 0) { $Report.Env.VpnAdapters -join '; ' } else { 'none' })")
+    if ($Report.Zapret) {
+        [void]$sb.AppendLine("  Zapret        : found=$($Report.Zapret.Found) | winws=$($Report.Zapret.Running) | farever.net=$($Report.Zapret.HasFarever) | GameFilter=$($Report.Zapret.GameFilterMode) | IPSet=$($Report.Zapret.IpsetMode)")
+    }
     return $sb.ToString()
 }
 
@@ -845,6 +1057,16 @@ Invoke-Expression $EngineCode
 # ============================================================================
 # CLI MODE (also used for automated verification)
 # ============================================================================
+if ($Quick) {
+    $swQ = [System.Diagnostics.Stopwatch]::StartNew()
+    $q = Invoke-QuickFareverTest -OnProgress { param($pct, $msg) Write-Host ("[{0,3}%] {1}" -f $pct, $msg) }
+    Write-Host "QUICK_OK=$($q.OkAll) ELAPSED=$($swQ.ElapsedMilliseconds)ms"
+    foreach ($ep in $q.Endpoints) {
+        Write-Host "  $($ep.HostName):$($ep.Port) [$($ep.IpAddress)] TCP=$($ep.TcpOk)($($ep.TcpMs)ms) TLS=$($ep.TlsOk)($($ep.TlsMs)ms, $($ep.TlsProtocol))"
+    }
+    exit 0
+}
+
 if ($Cli) {
     $rep = Invoke-FareverDiagnostics -OnProgress {
         param($pct, $msg)
@@ -863,7 +1085,7 @@ if ($Cli) {
 # ============================================================================
 # WPF DARK-THEME GUI
 # ============================================================================
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
 [xml]$Xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -923,6 +1145,58 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="bd" Property="Background" Value="#388BFD"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SuccessBtn" TargetType="Button" BasedOn="{StaticResource ActionBtn}">
+            <Setter Property="Background" Value="#238636"/>
+            <Setter Property="BorderBrush" Value="#2EA043"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2EA043"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ZapretBtn" TargetType="Button" BasedOn="{StaticResource ActionBtn}">
+            <Setter Property="Background" Value="#6E40C9"/>
+            <Setter Property="BorderBrush" Value="#8957E5"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#8957E5"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
@@ -1050,7 +1324,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
                     <Border Grid.Column="2" Style="{StaticResource CardBorder}">
                         <StackPanel>
-                            <TextBlock Text="5. Локальная среда (Firewall / Прокси / VPN)" FontSize="14" FontWeight="Bold" Foreground="#58A6FF" Margin="0,0,0,8"/>
+                            <TextBlock Text="5. Локальная среда и Zapret" FontSize="14" FontWeight="Bold" Foreground="#58A6FF" Margin="0,0,0,8"/>
                             <TextBox x:Name="TxtEnv" IsReadOnly="True" BorderThickness="0" Background="Transparent"
                                      Foreground="#E6EDF3" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" Text="Ожидание..."/>
                         </StackPanel>
@@ -1063,7 +1337,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
         <Border Grid.Row="4" Background="#161B22" BorderBrush="#30363D" BorderThickness="1"
                 CornerRadius="10" Padding="10" Margin="0,10,0,0">
             <WrapPanel VerticalAlignment="Center">
-                <Button x:Name="BtnRerun" Style="{StaticResource PrimaryBtn}" Content="Повторить проверку" Margin="0,2,8,2"/>
+                <Button x:Name="BtnQuickTest" Style="{StaticResource SuccessBtn}" Content="Быстрый тест (2 сек)" Margin="0,2,8,2"/>
+                <Button x:Name="BtnZapret" Style="{StaticResource ZapretBtn}" Content="Настроить для Zapret" Margin="0,2,8,2"/>
+                <Button x:Name="BtnRerun" Style="{StaticResource PrimaryBtn}" Content="Полная проверка" Margin="0,2,8,2"/>
                 <Button x:Name="BtnTogglePing" Style="{StaticResource ActionBtn}" Content="Включить DisplayPing" Margin="0,2,8,2"/>
                 <Button x:Name="BtnFlushDns" Style="{StaticResource ActionBtn}" Content="Сбросить DNS" Margin="0,2,8,2"/>
                 <Button x:Name="BtnResetNet" Style="{StaticResource ActionBtn}" Content="Сброс Winsock (Админ)" Margin="0,2,8,2"/>
@@ -1098,6 +1374,8 @@ $TxtDns          = $Window.FindName('TxtDns')
 $TxtPing         = $Window.FindName('TxtPing')
 $TxtGameLog      = $Window.FindName('TxtGameLog')
 $TxtEnv          = $Window.FindName('TxtEnv')
+$BtnQuickTest    = $Window.FindName('BtnQuickTest')
+$BtnZapret       = $Window.FindName('BtnZapret')
 $BtnRerun        = $Window.FindName('BtnRerun')
 $BtnTogglePing   = $Window.FindName('BtnTogglePing')
 $BtnFlushDns     = $Window.FindName('BtnFlushDns')
@@ -1109,10 +1387,12 @@ $BtnOpenDir      = $Window.FindName('BtnOpenDir')
 $script:LastReport = $null
 $script:BgState = [hashtable]::Synchronized(@{
     Running  = $false
+    Mode     = 'full'
     Progress = 0
     Message  = ''
     Done     = $false
     Report   = $null
+    QuickRes = $null
     Error    = $null
 })
 $script:PsInstance = $null
@@ -1169,6 +1449,10 @@ function Update-UiFromReport($rep) {
             $epLines.Add("[OK]   $($ep.Label)")
             $epLines.Add("       $($ep.HostName):$($ep.Port) -> $($ep.IpAddress)")
             $epLines.Add("       TCP: $($ep.TcpMs) ms | TLS: $($ep.TlsMs) ms ($($ep.TlsProtocol)) | $($ep.CertSubject)")
+        } elseif ($ep.ErrorStage -eq 'PORT_CLOSED') {
+            $epLines.Add("[INFO] $($ep.Label)")
+            $epLines.Add("       $($ep.HostName):$($ep.Port) -> $($ep.IpAddress)")
+            $epLines.Add("       $($ep.ErrorText)")
         } else {
             $epLines.Add("[FAIL] $($ep.Label)")
             $epLines.Add("       $($ep.HostName):$($ep.Port) -> $($ep.IpAddress)")
@@ -1261,6 +1545,14 @@ function Update-UiFromReport($rep) {
     if ($rep.Env.VpnAdapters.Count -gt 0) {
         $eLines.Add("VPN/TUN : $($rep.Env.VpnAdapters -join '; ')")
     }
+    if ($rep.Zapret) {
+        if ($rep.Zapret.Found) {
+            $eLines.Add("Zapret  : найден (winws=$(if ($rep.Zapret.Running) { 'ВКЛ' } else { 'выкл' }))")
+            $eLines.Add("  list  : farever.net=$(if ($rep.Zapret.HasFarever) { 'есть' } else { 'НЕТ' }) | GF=$($rep.Zapret.GameFilterMode) | IPSet=$($rep.Zapret.IpsetMode)")
+        } else {
+            $eLines.Add("Zapret  : не найден (winws=$(if ($rep.Zapret.Running) { 'ВКЛ' } else { 'выкл' }))")
+        }
+    }
     $TxtEnv.Text = $eLines -join "`n"
 
     # Update button states
@@ -1276,34 +1568,49 @@ function Update-UiFromReport($rep) {
 }
 
 function Start-DiagnosticsAsync {
+    param([string]$Mode = 'full')
     if ($script:BgState.Running) { return }
     $script:BgState.Running  = $true
+    $script:BgState.Mode     = $Mode
     $script:BgState.Progress = 5
-    $script:BgState.Message  = 'Запуск проверки...'
+    $script:BgState.Message  = if ($Mode -eq 'quick') { 'Быстрый тест TCP + TLS 1.3...' } else { 'Запуск полной проверки...' }
     $script:BgState.Done     = $false
     $script:BgState.Report   = $null
+    $script:BgState.QuickRes = $null
     $script:BgState.Error    = $null
 
-    $BtnRerun.IsEnabled = $false
-    $BtnCopy.IsEnabled  = $false
-    $BtnHtml.IsEnabled  = $false
+    $BtnQuickTest.IsEnabled = $false
+    $BtnRerun.IsEnabled     = $false
+    if ($Mode -eq 'full') {
+        $BtnCopy.IsEnabled = $false
+        $BtnHtml.IsEnabled = $false
+    }
     $DiagProgress.Value = 5
-    $ProgressText.Text  = 'Запуск проверки...'
+    $ProgressText.Text  = $script:BgState.Message
     $StatusBadge.BorderBrush    = Set-Brush '#388BFD'
     $StatusBadgeText.Foreground = Set-Brush '#79C0FF'
-    $StatusBadgeText.Text       = 'ПРОВЕРКА...'
+    $StatusBadgeText.Text       = if ($Mode -eq 'quick') { 'ТЕСТ...' } else { 'ПРОВЕРКА...' }
 
     $ps = [powershell]::Create()
     $null = $ps.AddScript($EngineCode)
     $null = $ps.AddScript({
         param($state)
         try {
-            $rep = Invoke-FareverDiagnostics -OnProgress {
-                param($pct, $msg)
-                $state.Progress = $pct
-                $state.Message  = $msg
+            if ($state.Mode -eq 'quick') {
+                $q = Invoke-QuickFareverTest -OnProgress {
+                    param($pct, $msg)
+                    $state.Progress = $pct
+                    $state.Message  = $msg
+                }
+                $state.QuickRes = $q
+            } else {
+                $rep = Invoke-FareverDiagnostics -OnProgress {
+                    param($pct, $msg)
+                    $state.Progress = $pct
+                    $state.Message  = $msg
+                }
+                $state.Report = $rep
             }
-            $state.Report = $rep
         } catch {
             $state.Error = $_.Exception.Message
         } finally {
@@ -1334,12 +1641,51 @@ $script:PollTimer.Add_Tick({
         } catch {}
 
         $script:BgState.Running = $false
-        $BtnRerun.IsEnabled = $true
+        $BtnQuickTest.IsEnabled = $true
+        $BtnRerun.IsEnabled     = $true
 
         if ($script:BgState.Error) {
             $VerdictTitle.Text = 'Ошибка во время диагностики'
             $VerdictBody.Text  = $script:BgState.Error
             $StatusBadgeText.Text = 'ОШИБКА'
+        } elseif ($script:BgState.Mode -eq 'quick' -and $script:BgState.QuickRes) {
+            $q = $script:BgState.QuickRes
+            $epLines = New-Object System.Collections.Generic.List[string]
+            foreach ($ep in $q.Endpoints) {
+                if ($ep.TcpOk -and $ep.TlsOk) {
+                    $epLines.Add("[OK]   $($ep.Label)")
+                    $epLines.Add("       $($ep.HostName):$($ep.Port) -> $($ep.IpAddress)")
+                    $epLines.Add("       TCP: $($ep.TcpMs) ms | TLS: $($ep.TlsMs) ms ($($ep.TlsProtocol)) | $($ep.CertSubject)")
+                } else {
+                    $epLines.Add("[FAIL] $($ep.Label)")
+                    $epLines.Add("       $($ep.HostName):$($ep.Port) -> $($ep.IpAddress)")
+                    $epLines.Add("       Этап: $($ep.ErrorStage) | $($ep.ErrorText)")
+                }
+                $epLines.Add("")
+            }
+            $TxtEndpoints.Text = ($epLines -join "`n").TrimEnd()
+
+            if ($q.OkAll) {
+                $VerdictBorder.BorderBrush  = Set-Brush '#22C55E'
+                $VerdictBorder.Background   = Set-Brush '#11221A'
+                $VerdictTitle.Foreground    = Set-Brush '#4ADE80'
+                $StatusBadge.BorderBrush    = Set-Brush '#22C55E'
+                $StatusBadgeText.Foreground = Set-Brush '#4ADE80'
+                $StatusBadgeText.Text       = 'ДОСТУПНО'
+                $VerdictTitle.Text          = "Быстрый тест ($($q.Timestamp)): серверы Farever доступны!"
+                $VerdictBody.Text           = 'TCP + TLS 1.3 до master.farever.net:60442 и шарда прошли успешно — можно заходить в игру.'
+                $VerdictActions.Visibility  = 'Collapsed'
+            } else {
+                $VerdictBorder.BorderBrush  = Set-Brush '#EF4444'
+                $VerdictBorder.Background   = Set-Brush '#291418'
+                $VerdictTitle.Foreground    = Set-Brush '#F87171'
+                $StatusBadge.BorderBrush    = Set-Brush '#EF4444'
+                $StatusBadgeText.Foreground = Set-Brush '#F87171'
+                $StatusBadgeText.Text       = 'НЕ ПРОШЛО'
+                $VerdictTitle.Text          = "Быстрый тест ($($q.Timestamp)): соединение всё ещё не проходит"
+                $VerdictBody.Text           = 'Переключите стратегию (например, general ALT11 / другие ALT) или проверьте Game Filter TCP и IPSet = any, затем нажмите «Быстрый тест (2 сек)» снова.'
+                $VerdictActions.Visibility  = 'Collapsed'
+            }
         } elseif ($script:BgState.Report) {
             Update-UiFromReport $script:BgState.Report
         }
@@ -1347,7 +1693,107 @@ $script:PollTimer.Add_Tick({
 })
 
 # Button handlers
-$BtnRerun.Add_Click({ Start-DiagnosticsAsync })
+$BtnQuickTest.Add_Click({ Start-DiagnosticsAsync -Mode 'quick' })
+$BtnRerun.Add_Click({ Start-DiagnosticsAsync -Mode 'full' })
+
+$BtnZapret.Add_Click({
+    $zDir = $null
+    if ($script:LastReport -and $script:LastReport.Zapret -and $script:LastReport.Zapret.Found) {
+        $zDir = $script:LastReport.Zapret.ZapretDir
+    } else {
+        $zCheck = Find-ZapretInstall
+        if ($zCheck.Found) { $zDir = $zCheck.ZapretDir }
+    }
+
+    if (-not $zDir) {
+        $choice = [System.Windows.MessageBox]::Show(
+            "Папка Zapret (Flowseal) не найдена автоматически.`n`nНажмите «Да», чтобы указать папку вручную.`nНажмите «Нет», чтобы открыть официальную страницу Flowseal на GitHub для скачивания.",
+            'Настройка для Zapret',
+            'YesNoCancel',
+            'Question'
+        )
+        if ($choice -eq 'Yes') {
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = 'Выберите папку с zapret-discord-youtube (где лежат service.bat и папка lists)'
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $zDir = $dlg.SelectedPath
+            } else { return }
+        } elseif ($choice -eq 'No') {
+            Start-Process 'https://github.com/Flowseal/zapret-discord-youtube/releases/latest'
+            $ProgressText.Text = 'Открыта официальная страница релизов Flowseal/zapret-discord-youtube.'
+            return
+        } else {
+            return
+        }
+    }
+
+    try {
+        $listsDir = [System.IO.Path]::Combine($zDir, 'lists')
+        if (-not (Test-Path -LiteralPath $listsDir)) {
+            [System.IO.Directory]::CreateDirectory($listsDir) | Out-Null
+        }
+        $userList = [System.IO.Path]::Combine($listsDir, 'list-general-user.txt')
+        $added = $false
+        if (Test-Path -LiteralPath $userList) {
+            Copy-Item -LiteralPath $userList -Destination "$userList.bak" -Force -ErrorAction SilentlyContinue
+            $existing = @(Get-Content -LiteralPath $userList -ErrorAction SilentlyContinue)
+            $hasIt = $false
+            foreach ($line in $existing) {
+                if ($line.Trim().ToLower() -eq 'farever.net') { $hasIt = $true; break }
+            }
+            if (-not $hasIt) {
+                $raw = [System.IO.File]::ReadAllText($userList)
+                $sep = if ($raw.Length -gt 0 -and -not $raw.EndsWith("`n")) { "`r`n" } else { '' }
+                [System.IO.File]::WriteAllText($userList, ($raw + $sep + "farever.net`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+                $added = $true
+            }
+        } else {
+            [System.IO.File]::WriteAllText($userList, "farever.net`r`n", (New-Object System.Text.UTF8Encoding($false)))
+            $added = $true
+        }
+
+        $zNow = Read-ZapretState -ZapretDir $zDir
+        if ($script:LastReport) {
+            $script:LastReport.Zapret = $zNow
+            Update-UiFromReport $script:LastReport
+        }
+
+        $statusMsg = if ($added) {
+            "Готово: домен farever.net добавлен в lists\list-general-user.txt (бэкап создан)."
+        } else {
+            "Домен farever.net уже есть в lists\list-general-user.txt."
+        }
+
+        $gfStatus = switch ($zNow.GameFilterMode) {
+            'disabled' { 'ВЫКЛ (НУЖНО ВКЛЮЧИТЬ TCP или all!)' }
+            'udp'      { 'только UDP (НУЖЕН TCP или all!)' }
+            default    { "$($zNow.GameFilterMode) (ОК)" }
+        }
+        $ipStatus = switch ($zNow.IpsetMode) {
+            'none' { 'none (НУЖНО переключить на any или loaded!)' }
+            default { "$($zNow.IpsetMode)" }
+        }
+
+        $svcPath = [System.IO.Path]::Combine($zDir, 'service.bat')
+        $summary = "$statusMsg`n`nПапка Zapret: $zDir`n• Game Filter: $gfStatus`n• IPSet Filter: $ipStatus`n`nПосле проверки настроек и перезапуска стратегии нажмите «Быстрый тест (2 сек)»."
+        if (Test-Path -LiteralPath $svcPath) {
+            $openSvc = [System.Windows.MessageBox]::Show(
+                "$summary`n`nОткрыть service.bat от имени администратора прямо сейчас?",
+                'Настройка для Zapret',
+                'YesNo',
+                'Information'
+            )
+            if ($openSvc -eq 'Yes') {
+                Start-Process -FilePath $svcPath -WorkingDirectory $zDir -Verb RunAs
+            }
+        } else {
+            [System.Windows.MessageBox]::Show($summary, 'Настройка для Zapret', 'OK', 'Information') | Out-Null
+        }
+        $ProgressText.Text = $statusMsg
+    } catch {
+        [System.Windows.MessageBox]::Show("Ошибка настройки Zapret:`n$($_.Exception.Message)", 'Farever NetCheck', 'OK', 'Error') | Out-Null
+    }
+})
 
 $BtnTogglePing.Add_Click({
     if (-not $script:LastReport -or -not $script:LastReport.Config.Exists) { return }
